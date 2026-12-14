@@ -695,6 +695,138 @@ jobs:
               }
           }
           MAINACTIVITY_EOF
+      - name: Fix captcha and pasted links
+        run: |
+          python3 - <<'PY'
+          import glob
+
+          def patch(name, old, new):
+              path = glob.glob('extracted_project/**/' + name, recursive=True)[0]
+              text = open(path).read()
+              if old not in text:
+                  raise SystemExit('Not found in ' + name + ': ' + old)
+              open(path, 'w').write(text.replace(old, new))
+
+          M = 'MainActivity.kt'
+          A = 'AdBlocker.kt'
+
+          # DuckDuckGo instead of Google (far fewer captchas)
+          patch(M, 'https://www.google.com/search?q=', 'https://duckduckgo.com/?q=')
+          patch(M, 'https://www.google.com', 'https://duckduckgo.com')
+
+          # A link typed into a search box opens directly
+          patch(M, 'val scheme = request.url.scheme\n', '''val scheme = request.url.scheme
+                      val host = request.url.host
+                      if (request.isForMainFrame && host != null && AdBlocker.isSearch(host)) {
+                          val q = request.url.getQueryParameter("q")?.trim()
+                          if (q != null && (q.startsWith("http://") || q.startsWith("https://")) && !q.contains(" ")) {
+                              view?.loadUrl(q)
+                              return true
+                          }
+                      }
+          ''')
+
+          # Do not run the ad guard on search / captcha pages
+          skip = r"if(/(^|\.)(google\.[a-z.]+|recaptcha\.net|gstatic\.com|duckduckgo\.com)$/.test(location.hostname)) return;"
+          for flag in ['if(window.__cosm) return;', 'if(window.__guard) return;']:
+              patch(A, flag, flag + '\n            ' + skip)
+
+          # Never remove captcha popups on other sites
+          patch(A, "var tag=e.tagName;", """var tag=e.tagName;
+                if(e.querySelector&&e.querySelector('iframe[src*="recaptcha"],iframe[src*="challenges.cloudflare"]')) return false;""")
+
+          # Block the xHamsterLive in-player ad
+          patch(A, '"doubleclick.net",', '"xhamsterlive.com", "doubleclick.net",')
+          patch(A, "function clean(){", """function clean(){
+                try{
+                  document.querySelectorAll('a[href*="xhamsterlive"]').forEach(function(a){
+                    var e=a, n=0;
+                    while(e&&e!==document.body&&n<6){
+                      var pos=getComputedStyle(e).position;
+                      if((pos==='absolute'||pos==='fixed')&&!e.querySelector('video')){ e.remove(); return; }
+                      e=e.parentElement; n++;
+                    }
+                    a.style.display='none';
+                  });
+                }catch(x){}""")
+
+          # Sorted, grouped download list
+          NEW = r'''private fun showVideoDialog(items: List<String>, sizes: Map<String, Long>) {
+                  val junk = Regex("preview|thumb|trailer|teaser|sprite|/ads?/|vast|promo", RegexOption.IGNORE_CASE)
+                  val visible = items.filter { !AdBlocker.isAd(Uri.parse(it).host) }
+                  if (visible.isEmpty()) {
+                      AlertDialog.Builder(this)
+                          .setTitle("No video found")
+                          .setMessage("Press play on the video first, then tap Download again.\n\nStreaming-only videos (blob / m3u8 / DRM) can't be downloaded.")
+                          .setPositiveButton("OK", null)
+                          .show()
+                      return
+                  }
+                  val (small, main) = visible.sortedByDescending { sizes[it] ?: -1L }
+                      .partition { junk.containsMatchIn(it) || (sizes[it] ?: Long.MAX_VALUE) < 3000000L }
+
+                  val boxes = ArrayList<Pair<String, android.widget.CheckBox>>()
+                  fun column() = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.VERTICAL }
+                  val root = column().apply { setPadding(32, 16, 32, 16) }
+
+                  fun add(parent: android.widget.LinearLayout, url: String, title: String, best: Boolean) {
+                      val uri = Uri.parse(url)
+                      val size = sizes[url]?.let { formatSize(it) } ?: "Size unknown"
+                      val box = android.widget.CheckBox(this)
+                      box.text = title + "  \u2022  " + size + "\n" + (uri.lastPathSegment ?: "video") + "\n" + uri.host
+                      box.setPadding(16, 24, 16, 24)
+                      box.isChecked = best
+                      if (best) {
+                          box.setBackgroundColor(android.graphics.Color.parseColor("#2E7D32"))
+                          box.setTextColor(android.graphics.Color.WHITE)
+                          box.setTypeface(null, android.graphics.Typeface.BOLD)
+                      }
+                      val params = android.widget.LinearLayout.LayoutParams(-1, -2)
+                      params.setMargins(0, 0, 0, 24)
+                      parent.addView(box, params)
+                      boxes.add(url to box)
+                  }
+
+                  main.forEachIndexed { i, u ->
+                      val best = i == 0 && sizes[u] != null
+                      add(root, u, if (best) "\u2605 BIGGEST" else "Video " + (i + 1), best)
+                  }
+                  if (small.isNotEmpty()) {
+                      val extra = column().apply { visibility = android.view.View.GONE }
+                      val toggle = Button(this)
+                      toggle.text = "Small / preview / ad clips (" + small.size + ")"
+                      toggle.setOnClickListener {
+                          extra.visibility = if (extra.visibility == android.view.View.GONE) android.view.View.VISIBLE else android.view.View.GONE
+                      }
+                      root.addView(toggle)
+                      root.addView(extra)
+                      small.forEachIndexed { i, u -> add(extra, u, "Clip " + (i + 1), false) }
+                  }
+
+                  val scroll = android.widget.ScrollView(this)
+                  scroll.addView(root)
+                  AlertDialog.Builder(this)
+                      .setTitle("Choose video to download")
+                      .setView(scroll)
+                      .setPositiveButton("Download") { _, _ ->
+                          val chosen = boxes.filter { it.second.isChecked }
+                          chosen.forEach {
+                              enqueueDownload(it.first, URLUtil.guessFileName(it.first, null, null), webView.settings.userAgentString)
+                          }
+                          if (chosen.isEmpty()) Toast.makeText(this, "Nothing selected", Toast.LENGTH_SHORT).show()
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              '''
+
+          path = glob.glob('extracted_project/**/' + M, recursive=True)[0]
+          text = open(path).read()
+          a = text.index('private fun showVideoDialog')
+          b = text.index('private fun enqueueDownload')
+          open(path, 'w').write(text[:a] + NEW + text[b:])
+          PY
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
