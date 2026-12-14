@@ -18,6 +18,684 @@ jobs:
       - name: Extract VideoDownloader zip
         run: unzip -o "$(ls *.zip | head -n 1)" -d extracted_project
 
+      - name: Apply ad-block and file-size patch
+        run: |
+          set -e
+          ADB=$(find extracted_project -name AdBlocker.kt | head -n 1)
+          MAIN=$(find extracted_project -name MainActivity.kt | head -n 1)
+          GRADLE=$(find extracted_project -path "*/app/build.gradle.kts" | head -n 1)
+          if [ -z "$ADB" ] || [ -z "$MAIN" ] || [ -z "$GRADLE" ]; then
+            echo "Project files not found"; exit 1
+          fi
+          if ! grep -q "androidx.webkit" "$GRADLE"; then
+            sed -i 's|implementation("com.google.android.material:material:1.12.0")|&\n    implementation("androidx.webkit:webkit:1.11.0")|' "$GRADLE"
+          fi
+          cat > "$ADB" <<'ADBLOCKER_EOF'
+          package com.ayan.videodownloader
+
+          import android.webkit.WebResourceResponse
+          import java.io.ByteArrayInputStream
+
+          object AdBlocker {
+
+              private val adHosts = listOf(
+                  "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+                  "adservice.google.com", "2mdn.net", "adnxs.com", "taboola.com",
+                  "outbrain.com", "popads.net", "popcash.net", "propellerads.com",
+                  "exoclick.com", "juicyads.com", "adsterra.com", "trafficjunky.com",
+                  "mgid.com", "revcontent.com", "criteo.com", "pubmatic.com",
+                  "rubiconproject.com", "openx.net", "amazon-adsystem.com",
+                  "moatads.com", "scorecardresearch.com", "adcolony.com",
+                  "applovin.com", "smartadserver.com", "onclickads.net", "clickadu.com",
+                  "hilltopads.net", "a-ads.com", "ad-maven.com", "admaven.com",
+                  "yllix.com", "bidvertiser.com", "adform.net", "serving-sys.com",
+                  "zedo.com", "adskeeper.com", "adcash.com", "richpartners.com",
+                  "tsyndicate.com", "monetag.com", "profitableratecpm.com",
+                  "effectivegatecpm.com", "highperformanceformat.com", "highrevenuegate.com",
+                  "onclickalgo.com", "onclckmn.com", "al5sm.com", "galaksion.com",
+                  "adspyglass.com", "trafficstars.com", "realsrv.com", "syndication.exdynsrv.com",
+                  "exdynsrv.com", "exosrv.com", "tsyndicate.com", "juicyads.com",
+                  "ero-advertising.com", "adxxx.com", "trafficfactory.biz", "plugrush.com",
+                  "adtng.com", "tubecorporate.com", "ads.mp4upload.com", "clickaine.com",
+                  "acscdn.com", "adsco.re", "pushance.com", "pushails.com", "notifpush.com",
+                  "pushwhy.com", "ntvpforever.com", "rtmark.net", "yieldmo.com", "teads.tv",
+                  "smaato.net", "inmobi.com", "mopub.com", "unityads.unity3d.com",
+                  "ads.pubmatic.com", "casalemedia.com", "contextweb.com", "lijit.com",
+                  "sharethrough.com", "triplelift.com", "33across.com", "sovrn.com",
+                  "bidswitch.net", "adsrvr.org", "turn.com", "bluekai.com", "demdex.net",
+                  "krxd.net", "quantserve.com", "hotjar.com", "mathtag.com", "adition.com",
+                  "propu.sh", "pushnami.com", "onesignal-ads.com", "popmyads.com",
+                  "go.oclasrv.com", "oclasrv.com", "adsession.com", "bestcontentweb.top",
+                  "videoadex.com", "vidazoo.com", "spotx.tv", "springserve.com",
+                  "adnium.com", "ad.gt", "clickaboo.com", "evadav.com", "adexchangeprediction.com"
+              )
+
+              // A host label that exactly equals one of these means "this is an ad / tracking server"
+              private val adLabels = setOf(
+                  "ad", "ads", "adserver", "adservice", "adservices", "adv", "banner", "banners",
+                  "popunder", "popads", "pop", "pops", "popup", "tracker", "tracking", "pixel",
+                  "analytics", "syndication", "adsystem", "adtech"
+              )
+
+              private val adLabelRegex = Regex("^(ads?|adserver|adv)[0-9]{1,3}$")
+
+              private val adUrlRegex = Regex(
+                  "(/ads?/|/ads?[-_.]|/adserver|/adservice|/advert|/banners?[/_.-]|popunder|pop-under|" +
+                  "clickunder|/popads|/prebid|/adsbygoogle|doubleclick|googlesyndication|/popup[-_.]|" +
+                  "/interstitial|/vast[.?/]|/pop\\.js|/pops\\.js)",
+                  RegexOption.IGNORE_CASE
+              )
+
+              private fun base(host: String): String {
+                  val p = host.lowercase().split(".")
+                  val n = if (p.size > 2 && p.last().length == 2 && p[p.size - 2].length <= 3) 3 else 2
+                  return p.takeLast(n).joinToString(".")
+              }
+
+              fun sameSite(a: String, b: String?) = b != null && base(a) == base(b)
+
+              fun isSearch(host: String) = listOf("google.", "bing.com", "duckduckgo.com")
+                  .any { base(host).startsWith(it) }
+
+              private val mediaExtensions = listOf(".mp4", ".webm", ".mkv", ".mov", ".m4v", ".3gp", ".flv")
+
+              fun isAd(host: String?): Boolean {
+                  if (host == null) return false
+                  val h = host.lowercase()
+                  if (adHosts.any { h == it || h.endsWith(".$it") }) return true
+                  val labels = h.split(".")
+                  if (labels.size < 2) return false
+                  return labels.dropLast(2).any { it in adLabels || adLabelRegex.matches(it) }
+              }
+
+              /** True when a (non main-frame) request URL looks like an ad / popup script. */
+              fun isAdUrl(url: String): Boolean {
+                  if (isMediaUrl(url)) return false
+                  return adUrlRegex.containsMatchIn(url)
+              }
+
+              fun isMediaUrl(url: String): Boolean {
+                  val low = url.lowercase()
+                  val path = low.substringBefore('?').substringBefore('#')
+                  if (mediaExtensions.any { path.endsWith(it) }) return true
+                  return low.contains("mime=video")
+              }
+
+              fun empty(): WebResourceResponse =
+                  WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+
+              /** Hides common ad containers on the page. */
+              val COSMETIC_JS = """
+                  (function(){
+                    if(window.__cosm) return;
+                    window.__cosm=true;
+                    var css='ins.adsbygoogle,[id*="google_ads"],[class*="adsbygoogle"],' +
+                      'iframe[src*="doubleclick"],iframe[src*="googlesyndication"],' +
+                      '[id*="banner-ad"],[class*="banner-ad"],[class*="popup-ad"],[id*="popunder"],' +
+                      '[id^="ad_"],[id^="ad-"],[class^="ad-"],[class^="ad_"],[class*=" ad-"],[class*=" ad_"],' +
+                      '[id^="ads-"],[id^="ads_"],[class^="ads-"],[class^="ads_"],[class*=" ads-"],[class*=" ads_"],' +
+                      '[id*="sponsor"],[class*="sponsor"],[class*="advert"],[id*="advert"],' +
+                      '[class*="promo-banner"],[class*="adslot"],[id*="adslot"],[class*="ad-slot"],' +
+                      '[data-ad],[data-ad-slot],[data-adunit],[data-google-query-id],' +
+                      'iframe[src*="/ads/"],iframe[src*="adserver"],iframe[src*="banner"],iframe[src*="popunder"],iframe[src*="popads"],' +
+                      'a[href*="doubleclick"],a[href*="popunder"],a[href*="/ads/"],' +
+                      '.ad-container,.ad-banner,.ads-container,.advert,.advertisement,.adbox,.ad-box,.adsbox,' +
+                      '.sponsored,.sponsor,.pop-ad,.popup-overlay,.overlay-ad,.video-ad,.vjs-ad,.preroll' +
+                      '{display:none!important;visibility:hidden!important;pointer-events:none!important}';
+                    var s=document.createElement('style');
+                    s.textContent=css;
+                    (document.head||document.documentElement).appendChild(s);
+                  })();
+              """.trimIndent()
+
+              /**
+               * Stops popups, ad redirects and invisible click-catching layers.
+               * Runs at document start in EVERY frame (including iframes) and again when the page finishes.
+               */
+              val GUARD_JS = """
+                  (function(){
+                    if(window.__guard) return;
+                    window.__guard=true;
+
+                    var noop=function(){return null;};
+                    try{ window.open=noop; }catch(e){}
+                    try{ Object.defineProperty(window,'open',{value:noop,writable:false,configurable:false}); }catch(e){}
+
+                    var here=location.hostname||'';
+                    var isSearch=/(^|\.)(google|bing|duckduckgo)\./.test(here);
+
+                    function base(h){
+                      var p=(h||'').toLowerCase().split('.');
+                      var n=(p.length>2&&p[p.length-1].length===2&&p[p.length-2].length<=3)?3:2;
+                      return p.slice(-n).join('.');
+                    }
+                    function external(u){
+                      try{
+                        var a=new URL(u,location.href);
+                        if(a.protocol!=='http:'&&a.protocol!=='https:') return true;
+                        return base(a.hostname)!==base(here);
+                      }catch(e){ return false; }
+                    }
+                    function stop(ev){
+                      try{ev.preventDefault();}catch(e){}
+                      try{ev.stopImmediatePropagation();}catch(e){}
+                      try{ev.stopPropagation();}catch(e){}
+                    }
+
+                    function isOverlay(e){
+                      if(!e||e===document.body||e===document.documentElement) return false;
+                      var tag=e.tagName;
+                      if(tag==='VIDEO'||tag==='AUDIO'||tag==='SOURCE'||tag==='IFRAME'||tag==='CANVAS') return false;
+                      if(e.querySelector&&e.querySelector('video,audio,input,button,textarea,select,canvas')) return false;
+                      var s=getComputedStyle(e);
+                      if(s.position!=='fixed'&&s.position!=='absolute') return false;
+                      var r=e.getBoundingClientRect();
+                      if(r.width<innerWidth*0.5||r.height<innerHeight*0.4) return false;
+                      var txt=((e.innerText||'')+'').trim();
+                      if(txt.length>20) return false;
+                      var z=parseInt(s.zIndex)||0;
+                      var empty=(e.children.length===0)&&(s.backgroundImage==='none')&&
+                                (parseFloat(s.opacity)<0.2||s.backgroundColor==='rgba(0, 0, 0, 0)'||s.backgroundColor==='transparent');
+                      return empty||z>=1000;
+                    }
+
+                    function overlayAt(x,y){
+                      var e=document.elementFromPoint(x,y);
+                      var guard=0;
+                      while(e&&guard<8){
+                        if(isOverlay(e)) return e;
+                        e=e.parentElement; guard++;
+                      }
+                      return null;
+                    }
+
+                    function onPoint(ev){
+                      try{
+                        var t=ev.touches&&ev.touches.length?ev.touches[0]:ev;
+                        var o=overlayAt(t.clientX,t.clientY);
+                        if(o) o.remove();
+                      }catch(e){}
+                    }
+                    document.addEventListener('touchstart',onPoint,true);
+                    document.addEventListener('mousedown',onPoint,true);
+
+                    document.addEventListener('click',function(ev){
+                      try{
+                        var t=ev.target;
+                        var a=(t&&t.closest)?t.closest('a'):null;
+                        if(!a||!a.href) return;
+                        if(isSearch) return;
+                        if(external(a.href)){ stop(ev); return; }
+                        if(a.target==='_blank') a.target='_self';
+                      }catch(e){}
+                    },true);
+
+                    var adSizes=['300x250','728x90','320x50','468x60','160x600','300x600','970x250','320x100','300x100','336x280','970x90','250x250','200x200'];
+                    function clean(){
+                      try{
+                        document.querySelectorAll('div,a,span,ins').forEach(function(e){ if(isOverlay(e)) e.remove(); });
+                        document.querySelectorAll('iframe').forEach(function(f){
+                          var src=f.src||'';
+                          if(!src||!external(src)) return;
+                          var r=f.getBoundingClientRect();
+                          var d=Math.round(r.width)+'x'+Math.round(r.height);
+                          if(adSizes.indexOf(d)>=0) f.remove();
+                        });
+                      }catch(e){}
+                    }
+                    function start(){ clean(); setInterval(clean,800); }
+                    if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',start);
+                    else start();
+                  })();
+              """.trimIndent()
+
+              /** Finds playable video/audio sources inside the current page. */
+              val SCAN_JS = """
+                  (function(){
+                    var r=[];
+                    document.querySelectorAll('video,video source,audio,audio source').forEach(function(v){
+                      var u=v.currentSrc||v.src;
+                      if(u && u.indexOf('http')===0 && r.indexOf(u)<0) r.push(u);
+                    });
+                    return JSON.stringify(r);
+                  })();
+              """.trimIndent()
+          }
+          ADBLOCKER_EOF
+          cat > "$MAIN" <<'MAINACTIVITY_EOF'
+          package com.ayan.videodownloader
+
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.app.DownloadManager
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Bitmap
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Environment
+          import android.view.KeyEvent
+          import android.view.inputmethod.EditorInfo
+          import android.view.inputmethod.InputMethodManager
+          import android.webkit.CookieManager
+          import android.webkit.URLUtil
+          import android.webkit.WebChromeClient
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebResourceResponse
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.ProgressBar
+          import android.widget.Toast
+          import androidx.activity.OnBackPressedCallback
+          import androidx.appcompat.app.AlertDialog
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import androidx.webkit.WebViewCompat
+          import androidx.webkit.WebViewFeature
+          import com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
+          import org.json.JSONArray
+          import org.json.JSONTokener
+          import com.google.android.material.snackbar.Snackbar
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.concurrent.ConcurrentHashMap
+          import java.util.concurrent.Executors
+          import java.util.concurrent.TimeUnit
+          import kotlin.concurrent.thread
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var webView: WebView
+              private lateinit var urlInput: EditText
+              private lateinit var progress: ProgressBar
+              private lateinit var fab: ExtendedFloatingActionButton
+
+              private val found = LinkedHashSet<String>()
+              private val lock = Any()
+
+              private val sizeCache = ConcurrentHashMap<String, Long>()
+              private val sizeTried = ConcurrentHashMap.newKeySet<String>()
+              private val sizeExecutor = Executors.newFixedThreadPool(3)
+              @Volatile private var userAgent: String = ""
+              @Volatile private var currentPageUrl: String? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  webView = findViewById(R.id.webView)
+                  urlInput = findViewById(R.id.urlInput)
+                  progress = findViewById(R.id.progress)
+                  fab = findViewById(R.id.fabDownload)
+
+                  setupWebView()
+
+                  findViewById<Button>(R.id.goButton).setOnClickListener { go() }
+                  urlInput.setOnEditorActionListener { _, actionId, event ->
+                      if (actionId == EditorInfo.IME_ACTION_GO || event?.keyCode == KeyEvent.KEYCODE_ENTER) {
+                          go(); true
+                      } else false
+                  }
+                  fab.setOnClickListener { onFabClick() }
+
+                  onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+                      override fun handleOnBackPressed() {
+                          if (webView.canGoBack()) webView.goBack()
+                          else {
+                              isEnabled = false
+                              onBackPressedDispatcher.onBackPressed()
+                          }
+                      }
+                  })
+
+                  requestPermissionsIfNeeded()
+                  updateFab()
+                  handleIntent(intent, firstLaunch = true)
+              }
+
+              override fun onNewIntent(intent: Intent?) {
+                  super.onNewIntent(intent)
+                  handleIntent(intent, firstLaunch = false)
+              }
+
+              // ---------------------------------------------------------------- WebView
+
+              @SuppressLint("SetJavaScriptEnabled")
+              private fun setupWebView() {
+                  CookieManager.getInstance().setAcceptCookie(true)
+                  CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+
+                  webView.settings.apply {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      mediaPlaybackRequiresUserGesture = false
+                      setSupportMultipleWindows(true)           // popups go to onCreateWindow, which refuses them
+                      javaScriptCanOpenWindowsAutomatically = false
+                      loadWithOverviewMode = true
+                      useWideViewPort = true
+                      builtInZoomControls = true
+                      displayZoomControls = false
+                  }
+                  userAgent = webView.settings.userAgentString
+
+                  // Inject ad guard into EVERY frame (iframes too) before the page's own scripts run
+                  if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                      WebViewCompat.addDocumentStartJavaScript(
+                          webView, AdBlocker.COSMETIC_JS + "\n" + AdBlocker.GUARD_JS, setOf("*")
+                      )
+                  }
+
+                  webView.webChromeClient = object : WebChromeClient() {
+                      override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                  progress.progress = newProgress
+                          progress.visibility = if (newProgress in 1..99) android.view.View.VISIBLE else android.view.View.GONE
+                      }
+
+                      override fun onCreateWindow(
+                          view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?
+                      ): Boolean = false // never open popups
+                  }
+
+                  webView.webViewClient = object : WebViewClient() {
+                      override fun shouldInterceptRequest(
+                          view: WebView?, request: WebResourceRequest
+                      ): WebResourceResponse? {
+                          val url = request.url.toString()
+                          if (AdBlocker.isAd(request.url.host)) return AdBlocker.empty()
+                          if (!request.isForMainFrame && AdBlocker.isAdUrl(url)) return AdBlocker.empty()
+                          if (AdBlocker.isMediaUrl(url)) addFound(url)
+                          return null
+                      }
+
+                      override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest): Boolean {
+                          val scheme = request.url.scheme
+                          val url = request.url.toString()
+                          if (scheme != "http" && scheme != "https") return true // block app-opening redirects
+                          if (AdBlocker.isAd(request.url.host)) return true       // block ad redirects
+                          if (!request.isForMainFrame) return AdBlocker.isAdUrl(url) // block ad iframes navigating
+
+                          // Block jumps to another site unless the user allows it
+                          val from = view?.url?.let { Uri.parse(it).host }
+                          val to = request.url.host
+                          if (from == null || AdBlocker.sameSite(from, to) || AdBlocker.isSearch(from)) return false
+                          Snackbar.make(webView, "Blocked redirect: $to", Snackbar.LENGTH_LONG)
+                              .setAction("Open") { webView.loadUrl(url) }
+                              .show()
+                          return true
+                      }
+
+                      override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                          currentPageUrl = url
+                          clearFound()
+                          if (!urlInput.hasFocus() && url != null) urlInput.setText(url)
+                      }
+
+                      override fun onPageFinished(view: WebView?, url: String?) {
+                          view?.evaluateJavascript(AdBlocker.COSMETIC_JS, null)
+                          view?.evaluateJavascript(AdBlocker.GUARD_JS, null)
+                          scanPage(null)
+                      }
+                  }
+
+                  // Normal file downloads triggered by the page itself
+                  webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+                      val name = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                      enqueueDownload(url, name, userAgent)
+                  }
+              }
+
+              // ---------------------------------------------------------------- Input
+
+              private fun handleIntent(intent: Intent?, firstLaunch: Boolean) {
+                  val shared = when (intent?.action) {
+                      Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
+                      Intent.ACTION_VIEW -> intent.dataString
+                      else -> null
+                  }
+                  val link = shared?.let { extractUrl(it) }
+                  if (link != null) {
+                      urlInput.setText(link)
+                      webView.loadUrl(link)
+                  } else if (firstLaunch) {
+                      webView.loadUrl("https://www.google.com")
+                  }
+              }
+
+              private fun extractUrl(text: String): String? =
+                  Regex("https?://\\S+").find(text)?.value
+
+              private fun normalize(text: String): String {
+                  extractUrl(text)?.let { return it }
+                  return if (text.contains(" ") || !text.contains(".")) {
+                      "https://www.google.com/search?q=" + Uri.encode(text)
+                  } else "https://$text"
+              }
+
+              private fun go() {
+                  val text = urlInput.text.toString().trim()
+                  if (text.isEmpty()) return
+                  webView.loadUrl(normalize(text))
+                  val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                  imm.hideSoftInputFromWindow(urlInput.windowToken, 0)
+                  urlInput.clearFocus()
+                  webView.requestFocus()
+              }
+
+              // ---------------------------------------------------------------- Video detection
+
+              private fun addFound(url: String) {
+                  val added = synchronized(lock) { found.add(url) }
+                  if (added) {
+                      runOnUiThread { updateFab() }
+                      prefetchSize(url)
+                  }
+              }
+
+              private fun clearFound() {
+                  synchronized(lock) { found.clear() }
+                  runOnUiThread { updateFab() }
+              }
+
+              private fun updateFab() {
+                  val n = synchronized(lock) { found.size }
+                  fab.text = if (n > 0) "Download ($n)" else "Download"
+              }
+
+              private fun scanPage(done: (() -> Unit)?) {
+                  webView.evaluateJavascript(AdBlocker.SCAN_JS) { value ->
+                      try {
+                          val text = JSONTokener(value).nextValue() as? String
+                          if (text != null) {
+                              val arr = JSONArray(text)
+                              for (i in 0 until arr.length()) addFound(arr.getString(i))
+                          }
+                      } catch (_: Exception) {
+                      }
+                      done?.invoke()
+                  }
+              }
+
+              private fun onFabClick() {
+                  scanPage { loadSizesThenShow() }
+              }
+
+              // ---------------------------------------------------------------- File size
+
+              /** Starts measuring the size as soon as a video is found, so it is ready when the button is tapped. */
+              private fun prefetchSize(url: String) {
+                  if (sizeCache.containsKey(url) || !sizeTried.add(url)) return
+                  try {
+                      sizeExecutor.execute {
+                          fetchSize(url, userAgent, currentPageUrl)?.let { sizeCache[url] = it }
+                      }
+                  } catch (_: Exception) {
+                  }
+              }
+
+              private fun loadSizesThenShow() {
+                  val items = synchronized(lock) { found.toList() }
+                  if (items.isEmpty()) {
+                      showVideoDialog(items, emptyMap())
+                      return
+                  }
+                  val ua = userAgent
+                  val referer = webView.url
+                  Toast.makeText(this, "Checking file size...", Toast.LENGTH_SHORT).show()
+                  fab.isEnabled = false
+
+                  thread {
+                      val missing = items.filter { !sizeCache.containsKey(it) }
+                      if (missing.isNotEmpty()) {
+                          val pool = Executors.newFixedThreadPool(4)
+                          missing.forEach { u -> pool.execute { fetchSize(u, ua, referer)?.let { sizeCache[u] = it } } }
+                          pool.shutdown()
+                          pool.awaitTermination(10, TimeUnit.SECONDS)
+                          pool.shutdownNow()
+                      }
+                      val sizes = HashMap<String, Long>()
+                      items.forEach { u -> sizeCache[u]?.let { sizes[u] = it } }
+                      runOnUiThread {
+                          if (!isFinishing && !isDestroyed) {
+                              fab.isEnabled = true
+                              showVideoDialog(items, sizes)
+                          }
+                      }
+                  }
+              }
+
+              private fun fetchSize(url: String, ua: String, referer: String?): Long? =
+                  probe(url, "GET", ua, referer) ?: probe(url, "HEAD", ua, referer)
+
+              /** GET with Range 0-0 (server answers with the total length) or a plain HEAD. */
+              private fun probe(url: String, method: String, ua: String, referer: String?): Long? {
+                  var c: HttpURLConnection? = null
+                  return try {
+                      c = URL(url).openConnection() as HttpURLConnection
+                      c.requestMethod = method
+                      c.instanceFollowRedirects = true
+                      c.connectTimeout = 5000
+                      c.readTimeout = 5000
+                      c.setRequestProperty("User-Agent", ua)
+                      c.setRequestProperty("Accept", "*/*")
+                      c.setRequestProperty("Accept-Encoding", "identity") // otherwise Content-Length can be missing
+                      if (method == "GET") c.setRequestProperty("Range", "bytes=0-0")
+                      if (referer != null) {
+                          c.setRequestProperty("Referer", referer)
+                          val ru = Uri.parse(referer)
+                          if (ru.scheme != null && ru.host != null) {
+                              c.setRequestProperty("Origin", ru.scheme + "://" + ru.host)
+                          }
+                      }
+                      CookieManager.getInstance().getCookie(url)?.let { c.setRequestProperty("Cookie", it) }
+                      val code = c.responseCode
+                      val size: Long? = when (code) {
+                          206 -> c.getHeaderField("Content-Range")?.substringAfterLast('/')?.trim()?.toLongOrNull()
+                          200 -> c.getHeaderField("Content-Length")?.trim()?.toLongOrNull()
+                          else -> null
+                      }
+                      if (size != null && size > 1L) size else null
+                  } catch (_: Exception) {
+                      null
+                  } finally {
+                      c?.disconnect()
+                  }
+              }
+
+              private fun formatSize(bytes: Long): String = when {
+                  bytes >= 1073741824L -> String.format("%.2f GB", bytes / 1073741824.0)
+                  bytes >= 1048576L -> String.format("%.1f MB", bytes / 1048576.0)
+                  else -> String.format("%d KB", bytes / 1024L)
+              }
+
+              private fun showVideoDialog(items: List<String>, sizes: Map<String, Long>) {
+                  if (items.isEmpty()) {
+                      AlertDialog.Builder(this)
+                          .setTitle("No video found")
+                          .setMessage(
+                              "Open the page and press play on the video first, then tap Download again.\n\n" +
+                              "Note: streaming-only videos (blob / m3u8 / DRM) can't be downloaded."
+                          )
+                          .setPositiveButton("OK", null)
+                          .show()
+                      return
+                  }
+
+                  val labels = items.map { u ->
+                      val uri = Uri.parse(u)
+                      val name = uri.lastPathSegment ?: "video"
+                      val size = sizes[u]?.let { formatSize(it) } ?: "Size unknown"
+                      "$name\n$size  (${uri.host})"
+                  }.toTypedArray()
+                  val checked = BooleanArray(items.size) { it == 0 }
+
+                  AlertDialog.Builder(this)
+                      .setTitle("Choose video to download")
+                      .setMultiChoiceItems(labels, checked) { _, which, isChecked -> checked[which] = isChecked }
+                      .setPositiveButton("Download") { _, _ ->
+                          var count = 0
+                          items.forEachIndexed { i, u ->
+                              if (checked[i]) {
+                                  enqueueDownload(u, URLUtil.guessFileName(u, null, null), webView.settings.userAgentString)
+                                  count++
+                              }
+                          }
+                          if (count == 0) Toast.makeText(this, "Nothing selected", Toast.LENGTH_SHORT).show()
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              // ---------------------------------------------------------------- Download
+
+              private fun enqueueDownload(url: String, fileName: String, userAgent: String?) {
+                  try {
+                      val safeName = System.currentTimeMillis().toString().takeLast(5) + "_" + fileName
+                      val request = DownloadManager.Request(Uri.parse(url))
+                          .setTitle(safeName)
+                          .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                          .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "VideoDownloader/$safeName")
+                          .addRequestHeader("User-Agent", userAgent ?: webView.settings.userAgentString)
+                          .addRequestHeader("Referer", webView.url ?: url)
+                      CookieManager.getInstance().getCookie(url)?.let { request.addRequestHeader("Cookie", it) }
+
+                      val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                      dm.enqueue(request)
+                      Toast.makeText(this, "Downloading: $safeName", Toast.LENGTH_SHORT).show()
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "Download failed: ${e.message}", Toast.LENGTH_LONG).show()
+                  }
+              }
+
+              // ---------------------------------------------------------------- Permissions
+
+              private fun requestPermissionsIfNeeded() {
+                  val needed = mutableListOf<String>()
+                  if (Build.VERSION.SDK_INT <= 28 &&
+                      ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                      != PackageManager.PERMISSION_GRANTED
+                  ) needed.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                      != PackageManager.PERMISSION_GRANTED
+                  ) needed.add(Manifest.permission.POST_NOTIFICATIONS)
+
+                  if (needed.isNotEmpty()) ActivityCompat.requestPermissions(this, needed.toTypedArray(), 1)
+              }
+
+              override fun onDestroy() {
+                  sizeExecutor.shutdownNow()
+                  webView.destroy()
+                  super.onDestroy()
+              }
+          }
+          MAINACTIVITY_EOF
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -48,3 +726,4 @@ jobs:
           gh release create "v1.0-${{ github.run_number }}" VideoDownloader.apk \
             --title "Video Downloader v1.0 (build ${{ github.run_number }})" \
             --notes "Automatic debug build"
+      
